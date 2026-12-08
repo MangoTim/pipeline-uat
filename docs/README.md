@@ -1,42 +1,35 @@
-# `docs/` — the design picture
+# Where the runbooks live
 
-The pipeline in this repository is the one drawn in
-`diagrams/pipeline/Pipeline-Design-UAT-PROD.png`.
+The lab's runbooks are **not** in this repository. They are one set for the
+whole lab, and they live with the application:
 
-| | |
+    MangoTim/hku-calendar, branch demo  ->  pipeline/docs/
+
+| Document | What it is |
 |---|---|
-| `diagrams/pipeline/Pipeline-Design-UAT-PROD.png` | the picture — the CI band, the three tiers, the approval gate |
-| `diagrams/pipeline/build_design.py` | the builder that draws it |
-| `diagrams/pipeline/build_diagrams.py` | the shared renderer the builder imports |
-| `diagrams/pipeline/reference-redhat-pipeline.png` | the Red Hat reference pipeline the CI band order is taken from |
+| `FROM-ZERO.md` | the guide: how the lab is built from nothing, host by host |
+| `SETUP-CHEATSHEET.md` | the BUILD sheet - one page per step, Step 0 to Step 21 |
+| `COMMAND-SHEET.md` | the OPERATING sheet - what to type to build, promote, roll back |
 
-## Rebuilding the picture
+The `.docx` next to each `.md` is generated from it by `build_docx.py`. Edit
+the Markdown, re-run the script - never edit the `.docx` directly.
 
-```bash
-cd docs/diagrams/pipeline
-python3 build_design.py
-```
+## Why they are not here
 
-It writes `Pipeline-Design-UAT-PROD.png` next to itself. Nothing else in the
-repository depends on the picture — the Jenkinsfile is the source of truth
-for what the pipeline does, and the picture is how it is explained.
+The three repositories - `pipeline-dev`, `pipeline-uat`, `pipeline-prod` -
+each build one environment. The runbooks describe all three at once, so
+keeping a copy in each of them would mean three copies to keep in sync and
+three chances to drift. One copy, with the rest of the application.
 
-## What the picture says
+## What is in this repository instead
 
-- **Three tiers, three hosts.** `.103` is the data tier (PostgreSQL 14).
-  `.104` is UAT **and** CI — Jenkins, the image registry, plus the UAT
-  container. `.105` is PROD, and nothing else.
-- **The CI band reads left to right.** `code scan → build → push → image
-  scan`. The code scan comes first on purpose: a hardcoded secret is caught
-  before it is baked into a layer and pushed to the registry. Both scans are
-  **Trivy** — the same open-source tool, no commercial scanner, no console.
-- **UAT and PROD are separate Jenkins jobs.** The CI band builds and deploys
-  UAT; the approval gate lives in the *second* job, which a human starts after
-  the UAT test has passed. The band therefore ends at UAT, and the promotion
-  is a job boundary, not a step inside one build.
-- **Both sites run the *same* image tag.** So the gate decides *whether* those
-  bytes reach production, never *which* bytes that is.
-- **The two boxes carry a `running <tag>` chip, and they are not equal.**
-  That is the picture of the whole point: UAT is on the candidate version
-  being tested, PROD is still on the version that was approved last. The two
-  carry the same tag only after the same bytes are promoted.
+This repository carries the things that are **only** true of the UAT tier:
+
+| Path | What it is |
+|---|---|
+| `Jenkinsfile` | the UAT job: check the DEV-tested source, build, scan, push, deploy UAT, record the promotion |
+| `app/` | this repository's copy of the application |
+| `ansible/` | the Ansible roles and the UAT inventory |
+| `ci/` | `apply-job.sh` and the UAT job XML |
+| `scripts/` | the scan and report tooling, and `app_hash.sh` |
+| `sites/uat/` | the UAT site bundle: env template, install script, site config |

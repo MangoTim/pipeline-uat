@@ -1,58 +1,76 @@
-// Jenkinsfile — the HKU ENGG Intranet UAT pipeline (the job `pipeline-uat`)
+// Jenkinsfile — the HKU ENGG Intranet UAT job
 //
-// Code scan → build → push to the registry → image scan → deploy & verify
-// → deploy UAT → record the promotion
-//
-// The production half is a SECOND job — Jenkinsfile.prod, the job
-// `pipeline-prod` — which a human starts AFTER the UAT test has passed. This
-// file never touches production. See "The two jobs" below.
+// Code scan -> build -> push to the registry -> image scan -> deploy & verify
+// -> deploy UAT -> record the promotion
 //
 // ============================================================================
 // What this repository is
 //
-//   THIS repository holds the PIPELINE: this file, the Ansible roles in
-//   ansible/, the setup script in scripts/ and the design picture in docs/.
+//   pipeline-uat is the UAT half of the pipeline. It owns:
 //
-//   The APPLICATION is not here. It lives in its own repository,
-//   hku/hku_intranet, and the 'Fetch App Source' stage clones it at a
-//   pinned commit into ${WORKSPACE}/app. That is the same two-repository
-//   shape the RHEL MCP pipeline uses (pipeline-dr + the app repo), and it
-//   keeps the pipeline and the code it ships independently versioned.
+//     the APPLICATION   app/ - the React source, the Containerfile, VERSION.
+//                       It is the UAT copy: it carries the same tree as
+//                       pipeline-dev, and the version branch that is being
+//                       tested lives here under the SAME branch name.
+//     the UAT site      sites/uat/ - the host preparation for 192.168.147.111:
+//                       its own user, its own directory, its own environment
+//                       file, its own PostgreSQL container.
+//     the DEPLOYMENT    ansible/ - the inventory for the UAT host and the
+//                       role that puts the image on it.
 //
-//   BOTH repositories live on the SELF-HOSTED GITLAB at 192.168.147.52 —
-//   this one as hku/pipeline_uat, the application as hku/hku_intranet. GitHub
-//   keeps a mirror of each, but nothing in the pipeline reads from it.
-//
-//   The pipeline and the application never mix: the container that UAT and
-//   PROD run is built from the app repository, and this file only decides
-//   WHAT gets built, WHERE it goes and WHEN it is allowed to go.
+//   The application and the pipeline never mix. The image is built from the
+//   tree in app/ as it is checked out - one commit, one artefact - and
+//   nothing is cloned at build time, so the artefact is exactly what the
+//   repository holds.
 //
 // ============================================================================
-// The lab layout
+// The three jobs, three repositories, one version
 //
-//   192.168.147.103   DB     PostgreSQL 14 — ONE instance holding TWO
-//                             databases, one per environment, and one role
-//                             per environment. The intranet DR site joins
-//                             this host later (the standby replica).
+//   REPOSITORY        JOB              STARTS ON              DEPLOYS
+//   pipeline-dev      pipeline-dev     a push (pollSCM)       DEV (.110:8096)
+//   pipeline-uat      pipeline-uat     a human                UAT (.111:8097)
+//   pipeline-prod     pipeline-prod    a human, after a test   PROD (.112:8093)
 //
-//   192.168.147.104   CI+UAT Jenkins and the image registry (CI),
-//                             plus the UAT container. This is where the
-//                             pipeline runs and where the candidate release
-//                             is tried out.
+//   Each repository holds ONE environment's part and builds it on its own.
+//   The DEV job builds the DEV image and puts it on the DEV site; the UAT job
+//   builds the UAT image and puts it on the UAT site; the PROD job promotes
+//   the bytes the UAT job recorded, and never builds anything.
 //
-//   192.168.147.105   PROD   the live site only.
+//   The version is carried by the BRANCH. The same branch name appears in
+//   all three repositories and walks with the release:
 //
-//   Why CI sits with UAT rather than with PROD: the pipeline builds and
-//   pushes images, which is untrusted work (it runs the app's install
-//   scripts and third-party packages). The database is the asset that must
-//   stay away from untrusted work; the application host is a much smaller
-//   prize, and the PROD container there runs as a non-root user out of a
-//   systemd unit that the pipeline never touches. CI on the PROD box would
-//   mean a compromised build owns the production host.
+//       v1.2 in pipeline-dev     -> tested on DEV
+//       v1.2 in pipeline-uat     -> the same tree, tested on UAT
+//       v1.2 in pipeline-prod    -> the same tree, promoted to PROD
 //
-//   The registry is on the CI host, so UAT pulls it over loopback and PROD
-//   pulls it over the network — which is the same path a real promotion
-//   takes.
+//   Every job takes a BRANCH parameter. Empty means "the branch this job's
+//   own SCM is configured with".
+//
+//   THIS job checks its own tree against the DEV record before it builds
+//   anything: the DEV job writes down the branch it built and a fingerprint
+//   of the application source, and if this branch was tested in DEV with
+//   DIFFERENT bytes, the build stops. That is the check that makes "tested
+//   in DEV, then the same thing in UAT" a fact rather than an intention.
+//
+// ============================================================================
+// The image registry
+//
+//   The registry is on the CI host: 192.168.147.110:8082, plain HTTP.
+//
+//   Each job has a repository of its own in it, so two jobs can never mint
+//   the same tag for different bytes:
+//
+//     pipeline-dev   192.168.147.110:8082/hku-intranet-dev:v1.1.08122601
+//     pipeline-uat   192.168.147.110:8082/hku-intranet:v1.1.08122601
+//
+//   Build numbers are per job, so `pipeline-dev #1` and `pipeline-uat #1` are
+//   both "1" - without a separate repository the two would publish the SAME
+//   tag for DIFFERENT bytes, and the second push would silently overwrite
+//   the first.
+//
+//   UAT and PROD run the SAME tag: this job's tag is the one the promotion
+//   record names, and the PROD job pulls exactly that. The approval gate
+//   decides WHETHER those bytes reach production, never WHICH bytes that is.
 //
 // ============================================================================
 // One-time setup required BEFORE the first build
@@ -62,18 +80,9 @@
 //        The CI band is 100% open source. Trivy is Apache-2.0
 //        (github.com/aquasecurity/trivy) and the vulnerability database it
 //        reads is open too. There is no commercial console, no licence, no
-//        account and no credential to create: the scanner runs as a
-//        `podman run` of a public image, against the public database.
+//        account and no credential to create.
 //
-//        `docker.io/aquasec/trivy` is the Docker Hub publication of that
-//        same open-source project (its canonical home is
-//        ghcr.io/aquasecurity/trivy) — `aquasec` there is the publisher
-//        namespace, not a commercial product.
-//
-//   2. Registry running
-//        podman run -d --name registry --network host \
-//          -v registry_data:/var/lib/registry \
-//          -e REGISTRY_HTTP_ADDR=:8082 docker.io/library/registry:2
+//   2. The registry, on the CI host: 192.168.147.110:8082.
 //
 //   3. The root-user rule
 //        The Containerfile ends with `USER bun`, and the 'Image Scan' stage
@@ -83,60 +92,46 @@
 //        base image that runs as root is caught even if the Containerfile
 //        says otherwise.
 //
-//   4. Pipeline job configuration — TWO jobs, one repository
-//        Definition:  Pipeline script from SCM
-//        SCM:         Git | git@192.168.147.52:hku/pipeline_uat.git
-//        Branch:      */main
-//        Credentials: SSH Private Key — the credential with id `gitlab-ssh`
-//        Script Path: Jenkinsfile              (the job `pipeline-uat`)
-//        Script Path: Jenkinsfile.prod         (the job `pipeline-prod`)
-//        (This repository IS the pipeline — the Jenkinsfiles, the Ansible
-//         roles and the setup script are all committed here, and the deploy
-//         stages run ${WORKSPACE}/ansible/deploy.yml from it.)
+//   4. This job on the controller
+//        The controller lives on the CI host (192.168.147.110:8081), which
+//        the pipeline-dev repository brings up. This job's own definition is
+//        ci/jobs/pipeline-uat.xml, and it is applied with:
 //
-//        The SCM is the self-hosted GitLab, NOT GitHub. The project
-//        hku/pipeline_uat is PRIVATE, so the job needs a credential. The
-//        one to use is an SSH Private Key with id `gitlab-ssh`, whose
-//        private half is the file the controller already holds at
-//        /var/jenkins_home/.ssh/id_rhai108_rsa — the same key that is
-//        registered on the GitLab account and that Ansible uses for the
-//        .104/.105 hosts. One key in the lab, three uses.
+//            bash ci/apply-job.sh
 //
-//        The credential is created from the script console (the
-//        createCredentials REST endpoint returns HTTP 500 on this
-//        controller):
+//        The job has NO trigger. A push starts pipeline-dev and nothing
+//        else.
 //
-//          def key = new File('/var/jenkins_home/.ssh/id_rhai108_rsa').getText('UTF-8')
-//          def src = new BasicSSHUserPrivateKey.DirectEntryPrivateKeySource(key)
-//          def cred = new BasicSSHUserPrivateKey(CredentialsScope.GLOBAL,
-//              'gitlab-ssh', 'git', src, null,
-//              'SSH key for the GitLab server at 192.168.147.52')
-//          cred.setKnownHostsFile(new File('/var/jenkins_home/.ssh/known_hosts').getText('UTF-8'))
-//          store.getCredentials().add(cred); store.save()
+//   5. The UAT site
+//        sites/uat/install.sh, run ONCE on 192.168.147.111 as root. It
+//        creates the site's own non-root user, the directories, the SSH key,
+//        the firewall rule, the site's own environment file and the site's
+//        own PostgreSQL container with its own database and its own role.
 //
-//        And the same known_hosts file is what the raw `git fetch` in the
-//        'Fetch App Source' stage checks the host key against.
+//        The environment file is at /home/uat/hku-intranet/env.list, mode
+//        0600, owned by the deploy user. It holds the database password, the
+//        Entra client secret and the SSO cookie secret, so it never travels
+//        through Jenkins.
 //
-//   4a. The trigger is pollSCM, not a webhook.
-//        A push to the PIPELINE repository starts a build. Not to the
-//        application repository — that was never what it did: the trigger
-//        derives the repositories it watches from the JOB's own SCM.
+//        SSO_COOKIE_SECRET is NOT optional: the server refuses to start in
+//        production mode without it.
 //
-//        It cannot be a GitLab webhook, for three reasons that all still
-//        hold: there is no `gitlab` plugin on this controller (and
-//        installing one would need a GitLab API token, which this lab does
-//        not have); the GitHub plugin's githubPush() derives the watched
-//        repositories by parsing a GitHub URL, and a git@host:path URL is
-//        not one, so it would fire for nothing; and a webhook would need a
-//        stable public URL for this controller, whose only public URL is an
-//        ephemeral Cloudflare tunnel whose hostname changes on every
-//        restart.
+//        On the host: python3.9 (the inventory pins it - RHEL 8 ships 3.6,
+//        which ansible-core >= 2.15 rejects), the pipeline's SSH key in the
+//        site's ~/.ssh/authorized_keys, `loginctl enable-linger <user>` so
+//        the systemd user manager survives a reboot, and the port open:
+//            firewall-cmd --permanent --add-port=8097/tcp
+//            firewall-cmd --reload && podman network reload
 //
-//        pollSCM is a CORE Jenkins trigger. It polls the job's own SCM over
-//        SSH every five minutes and starts a build when main moves. Nothing
-//        to install, nothing to renew, nothing to break on a restart.
+//        The UAT site's own PostgreSQL container:
+//            engg_uat  ->  engg_intranet_uat  only
+//        The database is on the SAME host as the application, reached over
+//        127.0.0.1 on the host network, and pg_hba.conf allows the role only
+//        from 127.0.0.1/32.
 //
-//   5. The agent must be the custom jenkins-with-podman image:
+//        Full walkthrough: sites/uat/README.md
+//
+//   6. The agent must be the custom jenkins-with-podman image:
 //        --net=host + /run/podman/podman.sock mounted as /var/run/docker.sock
 //        Host networking is what lets the scanner containers reach the
 //        registry and the Trivy DB registry.
@@ -144,104 +139,28 @@
 //        The agent drives the HOST's podman over that socket: the pipeline
 //        sets CONTAINER_HOST=unix:///var/run/docker.sock, so podman in the
 //        agent is a client of the host's rootful podman rather than a
-//        nested runtime. (A nested runtime cannot work here — the agent's
-//        rootfs is overlayfs and its cgroup tree is read-only. The whole
-//        reason for this is spelled out in the environment block.)
+//        nested runtime. (A nested runtime cannot work here - the agent's
+//        rootfs is overlayfs and its cgroup tree is read-only.)
 //        Host prerequisite:  systemctl enable --now podman.socket
 //
-//   6. Script approval (FIRST BUILD ONLY)
-//        Trivy runs as a `podman run` shell step — no sandboxed Groovy APIs
+//   7. Script approval (FIRST BUILD ONLY)
+//        Trivy runs as a `podman run` shell step - no sandboxed Groovy APIs
 //        are used, so no signatures need approving.
 //
-//   7. UAT / PROD deployment prerequisites (needed by the deploy stages)
-//        a) The environment file on each host, owned by the deploy user:
-//             /home/uat/hku-intranet/env.list     (UAT,  mode 0600)
-//             /home/rhai/hku-intranet/env.list    (PROD, mode 0600)
-//           Its contents are the RUNBOOK's Section 4.2 template
-//           (deliverable/RUNBOOK.md). Each file is its OWN — the UAT file
-//           carries UAT's own database role and password, not a copy of PROD's.
-//           The Ansible role only rewrites PORT (8097) and DB_NAME
-//           (engg_intranet_uat); the credentials are never copied across, so
-//           the UAT container cannot open the PROD database.
-//           The file holds the database password, the Entra client secret and
-//           the SSO cookie secret, so it never travels through Jenkins.
+// ============================================================================
+// What this job NEVER does
 //
-//           SSO_COOKIE_SECRET is NOT optional: the server refuses to start in
-//           production mode without it.
+//   It never touches the DEV site and it never touches production.
 //
-//        b) On .104 (UAT): python3.9 (the inventory pins it — RHEL 8 ships
-//           3.6, which ansible-core >= 2.15 rejects), the pipeline's SSH key
-//           in /home/uat/.ssh/authorized_keys, `loginctl enable-linger uat`
-//           so the systemd user manager survives a reboot, and the port open:
-//             firewall-cmd --permanent --add-port=8097/tcp
-//             firewall-cmd --reload && podman network reload
+//   Before the three repositories existed, one file served two jobs and they
+//   differed in a single parameter. The parameter was read from the JOB
+//   definition, and a job that carried no such parameter fell back to
+//   "deploy UAT" - so the DEV job deployed UAT and OVERWROTE the promotion
+//   record with bytes nobody had tested. The build went green.
 //
-//        c) On .103 (the DB host): the two database roles and their grants —
-//             engg_uat  -> engg_intranet_uat  only
-//             engg_prod -> engg_intranet      only
-//           and pg_hba.conf rules that allow each role only from the host it
-//           belongs to. Both environments then share the server without
-//           sharing the data.
-//
-//        d) The agent container must have ansible-playbook and the SSH key
-//           /var/jenkins_home/.ssh/id_rhai108_rsa. Both are already there for
-//           the mcp-dr-pipeline job — same agent container, same key. If the
-//           agent container was recreated, re-run
-//           scripts/install-jenkins-tools.sh; it is idempotent.
-//
-//        Full walkthrough: ansible/README.md
-//
-// ---------------------------------------------------------------------------
-// The two jobs
-//
-//   This file is the UAT half. The production half is a SECOND job —
-//   `pipeline-prod`, running Jenkinsfile.prod from this same repository.
-//
-//     JOB pipeline-uat  (this file)
-//        Checkout -> Fetch App Source -> Resolve Version -> Code Scan ->
-//        Build Image -> Push to Registry -> Image Scan -> Deploy & Verify ->
-//        Deploy UAT -> Record Promotion
-//        A push to main starts it. It never touches production.
-//
-//     JOB pipeline-prod  (Jenkinsfile.prod)
-//        Checkout -> Load Promotion Record -> Verify Promotion ->
-//        Manual Approval -> Deploy PROD
-//        NO triggers block — a push can never start it. A human starts it,
-//        after the UAT test has passed.
-//
-//   'Deploy & Verify' boots the image once ON THE CI HOST to prove it starts.
-//   Nothing is deployed from there. The last two stages put the image on UAT
-//   and then describe it for the promotion:
-//
-//     Deploy UAT (Database & Application)
-//        ansible -> .104:8097, its own database engg_intranet_uat, and the
-//        readiness check proves which database it is connected to
-//     Record Promotion
-//        writes down WHAT was deployed — image, digest, app commit, UAT
-//        endpoint — so the PROD job can promote those exact bytes later
-//
-//   The record is the carrier across the job boundary. The controller has no
-//   parameterized-trigger, no copy-artifact and no job-dsl, so the usual
-//   `build job: 'x', parameters: [...]` is not available — but both jobs run
-//   in the same container on the same jenkins_data volume, so a FILE under
-//   JENKINS_HOME carries the evidence from one job to the other. The PROD job
-//   is TOLD which bytes were tested; it cannot disagree with the UAT job
-//   about it.
-//
-//   UAT and PROD run the SAME TAG — the one this build pushed and scanned.
-//   The approval therefore decides WHETHER those exact bytes reach
-//   production, never WHICH bytes that is. The digest shown in the approval
-//   message is the registry digest that was proved byte-identical to the
-//   scanned image in the 'Push to Registry' stage.
-//
-//   UAT and PROD are two different HOSTS, separated by container name, port,
-//   environment file and DATABASE. The separate database is what makes UAT a
-//   separate environment and not a second view of production.
-//
-//   The approval is a plain Jenkins `input` step — no plugin needed. It lives
-//   in the PROD job now, so the two jobs are not connected in TIME at all:
-//   the human can test UAT for an hour, overnight, whatever, and then start
-//   the PROD job with the record of what was tested.
+//   Now the DEV job lives in another repository, with another Jenkinsfile,
+//   that has no UAT stage at all. This job has no DEV stage and no PROD
+//   stage. The promotion record is written here and by no other job.
 //
 // ---------------------------------------------------------------------------
 // Why a separate code-scan stage?
@@ -305,7 +224,15 @@
 //   frontend node_modules at all. See "Why a separate code-scan stage?".
 //
 //   Note: the Trivy database (~100 MB) is downloaded on the first run and is
-//   then cached in the existing trivy-cache volume.
+//   then cached in a volume of its own — `trivy-cache-<JOB_NAME>`, so the two
+//   jobs never share it.
+//
+//   Why per job and not one shared volume: Trivy takes a lock on its cache,
+//   and a second scan that finds the lock taken waits for it and then gives
+//   up: "cache may be in use by another process: timeout". That is not a
+//   code fault — it is the DEV job and the UAT job scanning at the same
+//   time, which the design allows on purpose. One cache per job means they
+//   can scan side by side; the cost is a second ~100 MB download.
 // ---------------------------------------------------------------------------
 // Image version tags
 //
@@ -313,24 +240,37 @@
 //
 //       v<major>.<minor>.<DDMMYY><NN>       e.g. v1.1.28102601
 //
-//   major.minor  comes from the VERSION file in the APP repository root.
+//   major.minor  comes from the VERSION file in app/.
 //                 Bump it to 1.2 for a big change, leave it at 1.1 for small
 //                 ones.
 //   DDMMYY       the build date, pinned to Hong Kong time (the agent
 //                 container runs UTC, the host runs America/New_York).
-//   NN           the UAT job's build number, zero padded to two digits. It is
+//   NN           this job's build number, zero padded to two digits. It is
 //                 monotonic, so a tag is never reused and always maps back to
-//                 exactly one UAT build.
+//                 exactly one build of this job.
 //
-//   Full reference: 192.168.147.104:8082/hku-intranet:v1.1.28102601
+//   THE TAG IS PUBLISHED INTO THE PROMOTED REPOSITORY:
 //
-//   THE PROD JOB NEVER MINTS A TAG. Build numbers are per job, so
-//   `pipeline-uat #1` and `pipeline-prod #1` on the same day would mint the
-//   SAME tag — v1.1.<DDMMYY>01 — for DIFFERENT bytes, and the second push
-//   would silently overwrite the first in the registry. The PROD job only
-//   ever READS the registry: its tag and its digest come from the promotion
-//   record. See Jenkinsfile.prod.
+//       192.168.147.110:8082/hku-intranet:v1.1.28102601
 //
+//   Build numbers are per job, so `pipeline-dev #1` and `pipeline-uat #1` are
+//   both "1". If both jobs published into the same repository they would
+//   mint the SAME tag for DIFFERENT bytes - the images carry build.number
+//   and build.url labels, so they are not the same image - and the second
+//   push would silently overwrite the first. The DEV job therefore publishes
+//   into `hku-intranet-dev`, and this job owns `hku-intranet`.
+//
+//   UAT AND PROD RUN THE SAME TAG - the one this build pushed and scanned.
+//   The approval therefore decides WHETHER those exact bytes reach
+//   production, never WHICH bytes that is. The digest shown in the approval
+//   message is the registry digest that was proved byte-identical to the
+//   scanned image in the 'Push to Registry' stage.
+//
+//   THIS JOB NEVER MINTS A TAG FOR PRODUCTION. `pipeline-uat #1` and
+//   `pipeline-prod #1` on the same day would mint the SAME tag for DIFFERENT
+//   bytes. The PROD job only READS the registry - its tag comes from the
+//   promotion record.
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // What the open-source scan covers — and the one thing it does not
 //
@@ -453,22 +393,27 @@
 //
 //   * bun audit exits 1 both for real findings AND when the npm advisory
 //     registry is unreachable. A registry outage therefore fails the build.
-// ============================================================================
 
 pipeline {
     agent any
 
     environment {
-        REGISTRY      = '192.168.147.104:8082'
-        REGISTRY_URL  = 'http://192.168.147.104:8082'
+        // Where the registry lives and what it is called. The registry is on
+        // the CI host, and it is plain HTTP.
+        REGISTRY      = '192.168.147.110:8082'
+        REGISTRY_URL  = 'http://192.168.147.110:8082'
+
+        // THIS JOB'S OWN repository in the registry. The DEV job publishes
+        // into `hku-intranet-dev`; this job owns `hku-intranet`, which is
+        // the repository the promotion record names and the PROD job pulls.
         IMAGE_NAME    = 'hku-intranet'
 
         // The ONE scanner in this pipeline, and it is open source.
         //
         // Trivy is Apache-2.0 (github.com/aquasecurity/trivy). The
         // `aquasec` in the image name is the Docker Hub PUBLISHER namespace
-        // for that same open-source project — its canonical home is
-        // ghcr.io/aquasecurity/trivy — and `aquasec/trivy-db:2` is the open
+        // for that same open-source project - its canonical home is
+        // ghcr.io/aquasecurity/trivy - and `aquasec/trivy-db:2` is the open
         // vulnerability database. Neither needs a licence, an account or a
         // commercial console, and the CI band has no credential for either.
         TRIVY_IMAGE   = 'docker.io/aquasec/trivy:0.76.1'
@@ -507,7 +452,7 @@ pipeline {
         //     does not exist on the host. The workspace is mounted into the
         //     agent from the jenkins_data volume, so the scans mount the
         //     app directory by its path inside that volume.
-        //   * The podman socket on the host is /run/podman/podman.sock —
+        //   * The podman socket on the host is /run/podman/podman.sock -
         //     /var/run/docker.sock is the name it is given INSIDE the
         //     agent, and the host has no such file.
         //
@@ -517,96 +462,80 @@ pipeline {
         CONTAINER_HOST = 'unix:///var/run/docker.sock'
         PODMAN_SOCK    = '/run/podman/podman.sock'
 
-        // Where the jenkins_data volume lives ON THE HOST. The app source is
-        // cloned into ${WORKSPACE}/app, i.e. into that volume, so this is the
-        // host-side path of the same directory the scans have to read.
+        // Where the jenkins_data volume lives ON THE HOST. The workspace is
+        // inside that volume, so this is the host-side path of the same
+        // directory the scans have to read.
         JENKINS_VOLUME_PATH = '/var/lib/containers/storage/volumes/jenkins_data/_data'
 
-        // 8093 is the live production port (container "hku-intranet"); the
-        // verify container uses 8094 so it cannot collide with it.
-        VERIFY_PORT   = '8094'
-
-        // The throwaway PostgreSQL the verify stage boots on the CI host.
+        // The verify container's port on the CI host, and the port of the
+        // throwaway PostgreSQL it is booted against.
+        //
         // The application initialises its schema at boot and refuses to start
         // when the database is unreachable, so the CI cannot verify the image
-        // against a closed port — it needs a real database. This one is a
+        // against a closed port - it needs a real database. That one is a
         // container of its own, on a port of its own, with a database of its
         // own: no UAT or PROD data is touched, and it is removed afterwards.
+        //
+        // These are THIS JOB's ports. The DEV job has its own pair, because
+        // the two jobs can run the CI band at the same time and a port can
+        // only be taken once.
+        //     pipeline-dev   8095 / 55433
+        //     pipeline-uat   8094 / 55432
+        VERIFY_PORT   = '8094'
         VERIFY_DB_PORT = '55432'
 
-        // The UAT site — ONE HOST, one container, one database:
-        //   UAT   192.168.147.104  (the intranet container)         user uat
-        //   DB    192.168.147.103  (the PostgreSQL server — one instance
-        //                           holding one database and one role per
-        //                           environment; the intranet DR site joins
-        //                           this host later)
+        // The UAT site - ONE HOST, one container, one database:
+        //   UAT   192.168.147.111  (the intranet container)         user uat
+        //   DB    127.0.0.1        (the PostgreSQL container ON THE SAME
+        //                           host - one server, one database, one
+        //                           role each)
         //
-        // The PROD site is the OTHER host (.105, user rhai, database
-        // engg_intranet) and its variables live in the PROD job —
-        // Jenkinsfile.prod. This job never deploys there.
+        // The DEV site is .110 (user dev, database engg_intranet_dev) and
+        // the PROD site is .112 (user rhai, database engg_intranet); those
+        // belong to the other two jobs, in the other two repositories. This
+        // job never deploys to either.
         //
-        // Each site gets its own port and — the part that matters — its OWN
+        // Each site gets its own port and - the part that matters - its OWN
         // DATABASE and its OWN database role, so a UAT session never touches
-        // production data even though both databases live on the same host.
-        UAT_HOST      = '192.168.147.104'
+        // production data even though all three databases are PostgreSQL.
+        UAT_HOST      = '192.168.147.111'
         UAT_PORT      = '8097'
         UAT_DB        = 'engg_intranet_uat'
 
-        // The pipeline's own repository — the one this Jenkinsfile lives in.
-        // The Checkout stage clones it; the deploy stages read the Ansible
-        // roles out of it.
+        // THIS repository - the one this Jenkinsfile lives in. The Checkout
+        // stage clones it, and the deploy stages read the Ansible roles out
+        // of it.
         //
-        // This is the SELF-HOSTED GITLAB, not GitHub. The project
-        // hku/pipeline_uat is PRIVATE, so the SCM step needs the
-        // `gitlab-ssh` credential — see setup item 4 in the header.
-        PIPELINE_REPO_URL = 'git@192.168.147.52:hku/pipeline_uat.git'
+        // This is GITHUB, not the self-hosted GitLab: the GitLab server at
+        // 192.168.147.52 is not reachable from these hosts. The repository
+        // is public, so no credential is needed.
+        //
+        // The application lives in app/ of THIS repository, so there is no
+        // second clone at build time: the artefact is exactly the commit
+        // that was checked out.
+        PIPELINE_REPO_URL = 'https://github.com/MangoTim/pipeline-uat.git'
 
-        // The APPLICATION repository. The 'Fetch App Source' stage clones it
-        // into ${WORKSPACE}/app, and everything after that — the version, the
-        // scans, the build — works on that copy.
-        //
-        // Also on the self-hosted GitLab, as hku/hku_intranet. The same
-        // release tags are on both hosts with the same SHAs, so a pin
-        // resolves to the same commit wherever it is read from.
-        //
-        // APP_REF pins the exact commit the pipeline builds. It must be a TAG
-        // (v1.1.1) or a full commit SHA — never a branch name. A branch moves
-        // under you, and "the artefact is exactly the commit named here" would
-        // be a lie. The 'Fetch App Source' stage refuses to run if this is a
-        // branch, so the pin cannot be lost by accident.
-        //
-        // Move it forward deliberately: that is the record of what was
-        // promoted to PROD.
-        APP_REPO = 'git@192.168.147.52:hku/hku_intranet.git'
-        APP_REF  = 'v1.1.2'
+        // The branch this job's own SCM is configured with. The BRANCH
+        // parameter overrides it for a single run - that is how a version
+        // branch is promoted without touching the job's configuration.
+        BASE_BRANCH       = 'main'
 
         // The controller's SSH key for Ansible. The path is relative to the
         // CONTROLLER's home, so the same inventory works from the Jenkins
         // container and from a developer machine. The Jenkins container's HOME
         // is /home/server, not JENKINS_HOME, so the "~" in ansible.cfg would
-        // not resolve — the deploy stages export ANSIBLE_PRIVATE_KEY_FILE.
-        ANSIBLE_KEY   = '/var/jenkins_home/.ssh/id_rhai108_rsa'
-
-        // The SSH key the git commands use when they talk to the GitLab
-        // server. The 'Fetch App Source' stage shells out to `git fetch`
-        // rather than using the Jenkins git step, and a shell cannot reach
-        // the `gitlab-ssh` credential — so it is given the key directly.
-        //
-        // It is the SAME key file as ANSIBLE_KEY, on purpose: one key in the
-        // lab, authorized on GitLab, on .104 and on .105.
-        GIT_SSH_KEY     = '/var/jenkins_home/.ssh/id_rhai108_rsa'
-        GIT_KNOWN_HOSTS = '/var/jenkins_home/.ssh/known_hosts'
+        // not resolve - the deploy stages export ANSIBLE_PRIVATE_KEY_FILE.
+        ANSIBLE_KEY   = '/var/jenkins_home/.ssh/id_intranet_lab_rsa'
 
         // Where the promotion record is written. JENKINS_HOME lives in the
-        // jenkins_data volume, so a record survives a container recreate —
+        // jenkins_data volume, so a record survives a container recreate -
         // the same lifetime as the jobs and the credentials. The PROD job
         // reads it from here, which is what carries the tested bytes across
         // the job boundary.
+        //
+        // The same directory holds dev-source.env, which the DEV job wrote:
+        // the branch it built and the fingerprint of the source it built.
         PROMOTION_DIR = '/var/jenkins_home/promotions/intranet'
-
-        // IMAGE_VERSION / FULL_IMAGE / SCAN_IMAGE are resolved at run time by
-        // the 'Resolve Version' stage — they depend on the VERSION file and
-        // on the build date, neither of which the environment block can read.
     }
 
     options {
@@ -619,138 +548,154 @@ pipeline {
         disableConcurrentBuilds()
     }
 
-    triggers {
-        // A push to the PIPELINE repository starts a build. Not to the
-        // application repository — that was never what this trigger did: the
-        // GitHub plugin derives the repositories it watches from the JOB's
-        // own SCM, so it only ever watched the pipeline repo.
-        //
-        // It is now pollSCM rather than a webhook, because the SCM is the
-        // self-hosted GitLab and the trigger has to work without a GitLab
-        // plugin:
-        //
-        //   * The GitHub plugin's githubPush() cannot watch a GitLab
-        //     repository. It derives the watched repositories from the job's
-        //     SCM by parsing the GitHub URL — a git@host:path URL is not one,
-        //     so the trigger would fire for nothing.
-        //   * There is no `gitlab` plugin on this controller, and installing
-        //     one would need a GitLab API token — and there is no token in
-        //     this lab.
-        //   * A GitLab webhook would need a stable public URL for this
-        //     controller. The only public URL it has is an ephemeral
-        //     Cloudflare quick tunnel, whose hostname changes on every
-        //     restart — the same fragility the GitHub webhook had.
-        //
-        // pollSCM has none of those problems: it polls the job's own SCM
-        // over SSH and starts a build when main moves. It is a core
-        // Jenkins trigger, so there is no plugin to keep installed.
-        pollSCM('H/5 * * * *')
-    }
+    // ---- NO `triggers` BLOCK HERE - ON PURPOSE ---------------------------
+    //
+    // This job has NO trigger at all, and that is the point. A push to the
+    // repository starts pipeline-dev, in the other repository, which deploys
+    // DEV and nothing else.
+    //
+    // The trigger would live in the JOB definition (ci/jobs/pipeline-uat.xml)
+    // if there were one - a Declarative `triggers` block is applied to
+    // whatever job runs this file, so it belongs with the job, not with the
+    // script. There is none, and that is deliberate: UAT - and with it the
+    // promotion record that production is promoted from - changes only when
+    // a human starts this job. Otherwise a push in the middle of a UAT test
+    // would replace the record with bytes nobody looked at.
+    //
+    // The BRANCH parameter is declared in the JOB definition for the same
+    // reason. A Declarative `parameters` block is re-applied on EVERY run,
+    // so it would reset the job's defaults behind your back.
 
     stages {
 
         stage('Checkout') {
-            steps {
-                // The pipeline's own repository. Everything the pipeline
-                // needs that is NOT the application lives here: this file,
-                // the Ansible roles, the setup script.
-                //
-                // The credential is the SSH Private Key with id `gitlab-ssh`
-                // — the public half of the key at
-                // /var/jenkins_home/.ssh/id_rhai108_rsa, which is registered
-                // on the GitLab account. The project is private, so without
-                // it the clone is refused.
-                git branch: 'main',
-                    url: "${PIPELINE_REPO_URL}",
-                    credentialsId: 'gitlab-ssh'
-            }
-        }
-
-        stage('Fetch App Source') {
-            // The application is a SEPARATE repository. This stage brings it
-            // in at a pinned commit, into ${WORKSPACE}/app — everything after
-            // this point (the version, the scans, the build) works on that
-            // copy, and the artefact is exactly the commit that is named
-            // here.
+            // THIS repository. Everything the pipeline needs is in it: the
+            // application in app/, the Ansible roles in ansible/, the CI band
+            // helpers in scripts/.
             //
-            // A tag or a SHA is fetched by REF, not by branch: `git clone
-            // --branch` only understands branches and tags, and cannot take a
-            // commit SHA at all. So the clone is done in three moves — init,
-            // fetch the one ref we want, check it out — which works for a tag
-            // and for a SHA the same way.
+            // NO credential: the repository is PUBLIC on GitHub. The GitLab
+            // SSH key is not used by this lab - the GitLab server is not
+            // reachable from these hosts.
+            //
+            // The branch is the BRANCH parameter when one is given, and the
+            // job's own SCM branch otherwise. It is the version: the same
+            // branch name is used in all three repositories, and it walks
+            // from DEV to UAT to PROD as the release is promoted.
             steps {
-                sh '''
-                    set -eux
-                    rm -rf app
-                    mkdir app
-                    cd app
-
-                    # The git commands below talk to the self-hosted GitLab
-                    # over SSH. A shell cannot reach the `gitlab-ssh`
-                    # credential, so the key is named directly — it is the
-                    # SAME key the Jenkins git step uses, and the same key
-                    # Ansible uses, so there is exactly one key in the lab.
-                    #
-                    # StrictHostKeyChecking=yes against a known_hosts file: the
-                    # host key is checked, not waved through.
-                    export GIT_SSH_COMMAND="ssh -i ${GIT_SSH_KEY} -o UserKnownHostsFile=${GIT_KNOWN_HOSTS} -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes"
-
-                    git init -q
-                    git remote add origin ${APP_REPO}
-
-                    # A branch name would make the build non-reproducible: the
-                    # same Jenkinsfile could produce two different artefacts on
-                    # two different days. Refuse it here rather than shipping
-                    # whatever the branch happens to point at today.
-                    if git ls-remote --heads origin ${APP_REF} | grep -q .; then
-                        echo "BLOCKED: APP_REF '${APP_REF}' is a BRANCH."
-                        echo "         APP_REF must be a release tag (v1.1.1) or a"
-                        echo "         full commit SHA, so the build is reproducible."
-                        exit 1
-                    fi
-
-                    git fetch --depth 1 origin ${APP_REF}
-                    git checkout -q FETCH_HEAD
-
-                    git rev-parse HEAD
-                    echo "App commit: $(git rev-parse HEAD)"
-                    ls -1
-                '''
                 script {
-                    env.APP_COMMIT = sh(script: 'cd app && git rev-parse HEAD', returnStdout: true).trim()
+                    def branch = (params.BRANCH ?: '').trim()
+                    if (branch == '') {
+                        branch = env.BASE_BRANCH
+                    }
+                    env.TARGET_BRANCH = branch
+                    echo "Branch : ${branch}"
+                }
+                git branch: "${env.TARGET_BRANCH}",
+                    url: "${PIPELINE_REPO_URL}"
+                script {
+                    // What was actually checked out. These three values are
+                    // what the promotion record names, and what tells a
+                    // later job WHICH bytes were tested.
+                    env.APP_REPO   = sh(script: 'git config --get remote.origin.url', returnStdout: true).trim()
+                    env.APP_COMMIT = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                    env.APP_BRANCH = env.TARGET_BRANCH
+
+                    // A fingerprint of the application source. The three
+                    // repositories each carry their own copy of it, and this
+                    // is how two copies are compared.
+                    env.APP_HASH   = sh(script: 'sh scripts/app_hash.sh', returnStdout: true).trim()
+
+                    echo "App repo   : ${env.APP_REPO}"
                     echo "App commit : ${env.APP_COMMIT}"
-                    echo "App ref    : ${APP_REF}"
+                    echo "App hash   : ${env.APP_HASH}"
                 }
             }
         }
 
+
+        stage('Check the DEV-tested source') {
+            // The three repositories each carry their own copy of the
+            // application, and the copy is made by a human when a version
+            // branch is promoted. This stage is what makes that copy
+            // trustworthy: it compares the source THIS build would ship with
+            // the source the DEV job already built and tested.
+            //
+            // The DEV job writes one line per build into dev-source.env:
+            //
+            //     <branch> <fingerprint> <build number>
+            //
+            // Three outcomes:
+            //
+            //   * this branch and this fingerprint were built in DEV  -> PASS
+            //   * this branch was built in DEV, with OTHER bytes      -> BLOCK
+            //   * this branch was never built in DEV                 -> WARN
+            //
+            // The middle case is the one that matters: the tree was changed
+            // after DEV tested it, so what UAT would ship is not what DEV
+            // was tested on. The last case is only a warning, because the
+            // DEV job may simply not have built that branch yet - the human
+            // may be testing in UAT first.
+            steps {
+                script {
+                    def record = "${env.PROMOTION_DIR}/dev-source.env"
+                    def present = sh(script: "test -f '${record}'", returnStatus: true)
+                    if (present != 0) {
+                        echo "No DEV record at ${record} - the DEV job has not built anything yet."
+                        echo "WARNING: this source has not been tested on DEV."
+                        return
+                    }
+                }
+                sh '''
+                    set -u
+                    BRANCH="${TARGET_BRANCH}"
+                    HASH="${APP_HASH}"
+                    RECORD="${PROMOTION_DIR}/dev-source.env"
+
+                    echo "branch       : ${BRANCH}"
+                    echo "fingerprint  : ${HASH}"
+                    echo "DEV record   : ${RECORD}"
+
+                    if awk -v b="${BRANCH}" -v h="${HASH}" '$1==b && $2==h {found=1} END {exit !found}' "${RECORD}"; then
+                        echo "OK: this exact source was built and tested on DEV."
+                        exit 0
+                    fi
+
+                    if awk -v b="${BRANCH}" '$1==b {seen=1} END {exit !seen}' "${RECORD}"; then
+                        echo "BLOCKED: branch ${BRANCH} was built in DEV, but with DIFFERENT source."
+                        echo "         DEV built these fingerprints of that branch:"
+                        awk -v b="${BRANCH}" '$1==b {print "           " $2 "  (build #" $3 ")"}' "${RECORD}"
+                        echo "         this build has ${HASH}."
+                        echo "         The source was changed after DEV tested it. Put the tested"
+                        echo "         tree into this branch, or build the branch DEV tested."
+                        exit 1
+                    fi
+
+                    echo "WARNING: branch ${BRANCH} has never been built in DEV."
+                    echo "         The source this build ships has not been tested on DEV."
+                '''
+            }
+        }
         stage('Resolve Version') {
             // The image tag is a version, not a build counter:
             //
             //     v<major>.<minor>.<DDMMYY><NN>
             //
-            //   major.minor  the release line, from the VERSION file in the
-            //                 repo root. Bump it to 1.2 when there is a big
-            //                 change, and back to 1.1 for small ones.
+            //   major.minor  the release line, from the VERSION file in app/.
+            //                 Bump it to 1.2 when there is a big change, and
+            //                 back to 1.1 for small ones.
             //   DDMMYY       the build date, pinned to Hong Kong time so the
             //                 tag does not depend on where the agent runs (the
             //                 agent container is UTC, the host is New York).
-            //   NN           the UAT job's build number, zero padded to two
+            //   NN           this job's build number, zero padded to two
             //                 digits. It is monotonic, so a tag is never reused
-            //                 and always maps back to exactly one UAT build.
+            //                 and always maps back to exactly one build of
+            //                 this job.
             //
             // Examples: v1.1.28102601, v1.1.28102602, then v1.2.28102603
             // after the version line is bumped.
-            //
-            // This stage runs in the UAT job ONLY. The PROD job must never
-            // mint a tag: build numbers are per job, so `pipeline-uat #1` and
-            // `pipeline-prod #1` on the same day would mint the SAME tag for
-            // different bytes, and the second push would silently overwrite
-            // the first in the registry. The PROD job only READS the
-            // registry — its tag comes from the promotion record.
             steps {
                 script {
-                    def base = sh(script: "tr -d ' \\n' < app/VERSION", returnStdout: true).trim()
+                    def base = sh(script: "tr -d ' \n' < app/VERSION", returnStdout: true).trim()
                     def day  = sh(script: "TZ=Asia/Hong_Kong date +%d%m%y", returnStdout: true).trim()
                     def seq  = sh(script: "printf '%02d' ${BUILD_NUMBER}", returnStdout: true).trim()
 
@@ -758,8 +703,10 @@ pipeline {
                     env.FULL_IMAGE    = "${env.REGISTRY}/${env.IMAGE_NAME}:${env.IMAGE_VERSION}"
                     env.SCAN_IMAGE    = "${env.IMAGE_NAME}-scan:${env.IMAGE_VERSION}"
 
+                    echo "Job           : ${env.JOB_NAME} #${BUILD_NUMBER}"
                     echo "Image version : ${env.IMAGE_VERSION}"
                     echo "Full image ref: ${env.FULL_IMAGE}"
+                    echo "Verify ports  : ${env.VERIFY_PORT} (app) / ${env.VERIFY_DB_PORT} (db)"
                 }
             }
         }
@@ -777,14 +724,16 @@ pipeline {
                     # 1. Trivy — hardcoded secrets in the SOURCE TREE.
                     #    `trivy fs` walks a directory. It needs no image and no
                     #    container runtime socket, only the Trivy database
-                    #    (cached in the trivy-cache volume after the first run).
+                    #    (cached in the trivy-cache-<JOB_NAME> volume after the
+                    #    first run — one per job, so two jobs can scan at the
+                    #    same time without fighting over the cache lock).
                     #    HARD GATE: --exit-code 1 turns any detected secret into
                     #    a build failure.
                     # ------------------------------------------------------------------
                     SECRET_RC=0
-                    podman run --rm --name hku-trivy-fs-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-fs-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/src:ro \
                         ${TRIVY_IMAGE} \
@@ -812,9 +761,9 @@ pipeline {
                     # blocks on any secret the JSON run saw. Both must be
                     # clean for the build to pass.
                     # ------------------------------------------------------------------
-                    podman run --rm --name hku-trivy-fs-json-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-fs-json-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/src:ro \
                         ${TRIVY_IMAGE} \
@@ -854,13 +803,13 @@ pipeline {
                     #    a scan failure, not a finding. Nothing is written:
                     #    the directory is identical before and after.
                     # ------------------------------------------------------------------
-                    podman run --rm --name hku-audit-fs-${BUILD_NUMBER} \
+                    podman run --rm --name hku-audit-fs-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/app \
                         --entrypoint sh -w /app oven/bun:1.4-alpine \
                         -c 'bun audit --json' > bun-audit-root.json 2> bun-audit-root.log || true
 
-                    podman run --rm --name hku-audit-fs-srv-${BUILD_NUMBER} \
+                    podman run --rm --name hku-audit-fs-srv-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/app \
                         --entrypoint sh -w /app/server oven/bun:1.4-alpine \
@@ -916,9 +865,19 @@ pipeline {
                         # $1 label, $2 lockfile, $3 audit json, $4 report file,
                         # $5 extra flags (may be empty — hence ${5:-}, the
                         # shell runs with `set -u`)
+                        #
+                        # The exit status is captured with `|| rc=$?` and NOT
+                        # with a plain `rc=$?` on the next line. Jenkins runs
+                        # every `sh` step under `set -e`, so a plain
+                        # `rc=$?` is never reached: the shell aborts the
+                        # moment the script exits non-zero, the report is
+                        # never printed and the console shows a bare
+                        # "script returned exit code 1" with no reason.
+                        # Every other gate in this file already uses the
+                        # `|| VAR=$?` form.
+                        rc=0
                         python3 scripts/audit_scope.py "$2" "$3" \
-                            --level high --label "$1" ${5:-} > "$4" 2>&1
-                        rc=$?
+                            --level high --label "$1" ${5:-} > "$4" 2>&1 || rc=$?
                         cat "$4"
                         if [ "$rc" -eq 2 ]; then
                             echo "BLOCKED: the dependency audit for $1 could not be verified — see $4"
@@ -1148,9 +1107,9 @@ pipeline {
                     # has nothing to do with what is actually deployed.
                     # ------------------------------------------------------------------
                     CONFIG_RC=0
-                    podman run --rm --name hku-trivy-config-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-config-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -v ${JENKINS_VOLUME_PATH}/workspace/${JOB_NAME}/app:/src:ro \
                         ${TRIVY_IMAGE} \
                         config \
@@ -1236,10 +1195,10 @@ pipeline {
                     # finding at ANY severity, so none may be filtered away
                     # before the script sees it.
                     TRIVY_RC=0
-                    podman run --rm --name hku-trivy-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         ${TRIVY_IMAGE} \
                         image --scanners vuln,secret \
@@ -1295,10 +1254,10 @@ pipeline {
                     # day is the authority, not a number written down here.
                     # ------------------------------------------------------------------
                     TRIVY_OS_RC=0
-                    podman run --rm --name hku-trivy-os-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-os-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         ${TRIVY_IMAGE} \
                         image --scanners vuln \
@@ -1319,10 +1278,10 @@ pipeline {
 
                     # The HIGH findings are not gated, but they are assessed, so
                     # they belong in the artifact that goes to the client.
-                    podman run --rm --name hku-trivy-os-high-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-os-high-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         ${TRIVY_IMAGE} \
                         image --scanners vuln \
@@ -1348,10 +1307,10 @@ pipeline {
                     # JSON is a CRITICAL in the image, whatever the table run
                     # said.
                     # ------------------------------------------------------------------
-                    podman run --rm --name hku-trivy-os-json-${BUILD_NUMBER} \
+                    podman run --rm --name hku-trivy-os-json-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host --security-opt label=disable \
                         -v ${PODMAN_SOCK}:/var/run/docker.sock \
-                        -v trivy-cache:/root/.cache/trivy \
+                        -v trivy-cache-${JOB_NAME}:/root/.cache/trivy \
                         -e TRIVY_DB_REPOSITORY=docker.io/aquasec/trivy-db:2 \
                         ${TRIVY_IMAGE} \
                         image --scanners vuln \
@@ -1471,7 +1430,7 @@ pipeline {
                     # still own port 55432, and the next build would then fail
                     # with "address already in use". --replace removes the
                     # leftover first, so the stage is repeatable.
-                    podman run -d --replace --name hku-verify-db-${BUILD_NUMBER} \
+                    podman run -d --replace --name hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host \
                         -e POSTGRES_USER=verify \
                         -e POSTGRES_PASSWORD=verify \
@@ -1484,22 +1443,22 @@ pipeline {
                     # is on the image's PATH but is NOT what `podman exec`
                     # resolves a bare command name against.
                     for i in $(seq 1 30); do
-                        if podman exec hku-verify-db-${BUILD_NUMBER} \
+                        if podman exec hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} \
                              /usr/local/bin/pg_isready -h 127.0.0.1 -p ${VERIFY_DB_PORT} \
                              -U verify -d engg_intranet_verify > /dev/null 2>&1; then
                             break
                         fi
                         sleep 2
                     done
-                    podman exec hku-verify-db-${BUILD_NUMBER} \
+                    podman exec hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} \
                         /usr/local/bin/pg_isready -h 127.0.0.1 -p ${VERIFY_DB_PORT} \
                         -U verify -d engg_intranet_verify \
                         || { echo "BLOCKED: the throwaway database did not start"; \
-                             podman logs hku-verify-db-${BUILD_NUMBER} || true; \
+                             podman logs hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} || true; \
                              exit 1; }
 
                     # ----- the application under test ------------------------------------
-                    podman run -d --replace --name hku-intranet-verify-${BUILD_NUMBER} \
+                    podman run -d --replace --name hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} \
                         --network host \
                         -e HOST=127.0.0.1 \
                         -e PORT=${VERIFY_PORT} \
@@ -1521,12 +1480,12 @@ pipeline {
 
                     curl -fsS "http://127.0.0.1:${VERIFY_PORT}/health" | grep -q '"status":"ok"' \
                         || { echo "BLOCKED: /health did not return status ok"; \
-                             podman logs hku-intranet-verify-${BUILD_NUMBER} || true; \
+                             podman logs hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} || true; \
                              exit 1; }
 
                     curl -fsS "http://127.0.0.1:${VERIFY_PORT}/" | grep -q '<div id="root">' \
                         || { echo "BLOCKED: SPA index missing root div"; \
-                             podman logs hku-intranet-verify-${BUILD_NUMBER} || true; \
+                             podman logs hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} || true; \
                              exit 1; }
 
                     # The application's own readiness answer: which database it
@@ -1543,11 +1502,11 @@ pipeline {
                     echo "${READY}"
                     echo "${READY}" | grep -q '"db":"ok"' \
                         || { echo "BLOCKED: the application did not reach its database"; \
-                             podman logs hku-intranet-verify-${BUILD_NUMBER} || true; \
+                             podman logs hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} || true; \
                              exit 1; }
                     echo "${READY}" | grep -q '"database":"engg_intranet_verify"' \
                         || { echo "BLOCKED: the application is on the wrong database"; \
-                             podman logs hku-intranet-verify-${BUILD_NUMBER} || true; \
+                             podman logs hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} || true; \
                              exit 1; }
 
                     echo "Webpage verified: /health ok + SPA root div + database reachable on 127.0.0.1:${VERIFY_PORT}"
@@ -1560,12 +1519,13 @@ pipeline {
                         # operation — silently, with rc 0 — when ONE of the
                         # names does not exist. Without --ignore the leftover
                         # container keeps port 55432 and the next build fails.
-                        podman rm -f --ignore hku-intranet-verify-${BUILD_NUMBER} \
-                                           hku-verify-db-${BUILD_NUMBER} || true
+                        podman rm -f --ignore hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} \
+                                           hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} || true
                     '''
                 }
             }
         }
+
 
         stage('Deploy UAT (Database & Application)') {
             // The three chips of the design picture, in one stage:
@@ -1577,10 +1537,10 @@ pipeline {
             //                PostgreSQL server, and the readiness check proves
             //                which database it is actually connected to
             //
-            // UAT is 192.168.147.104 — the same host the CI runs on, and the
-            // host that also carries the other project's DR site. The
-            // database is on .103 (the data tier), reached over the network
-            // with UAT's own role.
+            // UAT is 192.168.147.111 - its OWN host, with its OWN PostgreSQL
+            // container and its OWN database role. The image is pulled from
+            // the registry on .110 over the network, which is the same path
+            // a real promotion takes.
             steps {
                 sh '''
                     set -eux
@@ -1629,12 +1589,12 @@ pipeline {
         stage('Record Promotion') {
             // The last stage of this job. It writes down WHAT was deployed to
             // UAT, so the pipeline-prod job can promote those exact bytes
-            // later — an hour later, overnight, whenever the human has
+            // later - an hour later, overnight, whenever the human has
             // finished testing.
             //
             // The record is a KEY=VALUE file under JENKINS_HOME. That
             // directory is in the jenkins_data volume, so it survives a
-            // container recreate, and both jobs run in the same container —
+            // container recreate, and both jobs run in the same container -
             // which is what makes a file a working carrier between them.
             // (The controller has no parameterized-trigger, no copy-artifact
             // and no job-dsl, so the usual `build job: ..., parameters: ...`
@@ -1643,9 +1603,14 @@ pipeline {
             // It is written AFTER the UAT health and database checks pass, so
             // a record can only ever describe an image that actually reached
             // UAT and was actually running there.
+            //
+            // NO OTHER JOB WRITES THIS FILE. That is the whole point of the
+            // three-repository split: before it, the DEV job could write it,
+            // and it did - with bytes nobody had tested, and the build went
+            // green.
             steps {
                 script {
-                    def promotionId = "uat-${BUILD_NUMBER}"
+                    def promotionId = "uat-" + BUILD_NUMBER
 
                     // The date is pinned to Hong Kong time, like the tag's
                     // DDMMYY part: the agent container runs UTC and the host
@@ -1657,28 +1622,32 @@ pipeline {
                         script: "date +%s",
                         returnStdout: true).trim()
 
-                    // No shell is involved in writing this — Groovy builds the
+                    // No shell is involved in writing this - Groovy builds the
                     // text, so nothing can be mangled by quoting and the
                     // values cannot be interpreted as commands.
-                    def record = """\
-# written by the pipeline-uat job (UAT build #${BUILD_NUMBER})
-PROMOTION_ID=${promotionId}
-UAT_BUILD_NUMBER=${BUILD_NUMBER}
-UAT_BUILD_URL=${BUILD_URL}
-CREATED_AT=${createdAt}
-CREATED_AT_EPOCH=${createdAtEpoch}
-FULL_IMAGE=${env.FULL_IMAGE}
-IMAGE_DIGEST=${env.IMAGE_DIGEST}
-IMAGE_VERSION=${env.IMAGE_VERSION}
-REGISTRY=${env.REGISTRY}
-IMAGE_NAME=${env.IMAGE_NAME}
-APP_REPO=${env.APP_REPO}
-APP_REF=${env.APP_REF}
-APP_COMMIT=${env.APP_COMMIT}
-UAT_HOST=${env.UAT_HOST}
-UAT_PORT=${env.UAT_PORT}
-UAT_DB=${env.UAT_DB}
-"""
+                    //
+                    // A LIST, joined: one entry per line, so a value that
+                    // carries a newline cannot break the KEY=VALUE shape.
+                    def record = ([
+                        "# written by the pipeline-uat job (UAT build #${BUILD_NUMBER})",
+                        "PROMOTION_ID=${promotionId}",
+                        "UAT_BUILD_NUMBER=${BUILD_NUMBER}",
+                        "UAT_BUILD_URL=${BUILD_URL}",
+                        "CREATED_AT=${createdAt}",
+                        "CREATED_AT_EPOCH=${createdAtEpoch}",
+                        "FULL_IMAGE=${env.FULL_IMAGE}",
+                        "IMAGE_DIGEST=${env.IMAGE_DIGEST}",
+                        "IMAGE_VERSION=${env.IMAGE_VERSION}",
+                        "REGISTRY=${env.REGISTRY}",
+                        "IMAGE_NAME=${env.IMAGE_NAME}",
+                        "APP_REPO=${env.APP_REPO}",
+                        "APP_BRANCH=${env.APP_BRANCH}",
+                        "APP_COMMIT=${env.APP_COMMIT}",
+                        "APP_HASH=${env.APP_HASH}",
+                        "UAT_HOST=${env.UAT_HOST}",
+                        "UAT_PORT=${env.UAT_PORT}",
+                        "UAT_DB=${env.UAT_DB}",
+                    ]).join('\n') + '\n'
                     writeFile file: 'promotion.env', text: record
 
                     env.PROMOTION_ID = promotionId
@@ -1722,18 +1691,18 @@ UAT_DB=${env.UAT_DB}
                 # names does not exist. Most of these names do not exist in
                 # any given build, so without --ignore this block removes
                 # nothing at all.
-                podman rm -f --ignore hku-audit-${BUILD_NUMBER} \
-                             hku-audit-fs-${BUILD_NUMBER} \
-                             hku-audit-fs-srv-${BUILD_NUMBER} \
-                             hku-trivy-config-${BUILD_NUMBER} \
-                             hku-trivy-${BUILD_NUMBER} \
-                             hku-trivy-fs-${BUILD_NUMBER} \
-                             hku-trivy-fs-json-${BUILD_NUMBER} \
-                             hku-trivy-os-${BUILD_NUMBER} \
-                             hku-trivy-os-high-${BUILD_NUMBER} \
-                             hku-trivy-os-json-${BUILD_NUMBER} \
-                             hku-intranet-verify-${BUILD_NUMBER} \
-                             hku-verify-db-${BUILD_NUMBER} 2>/dev/null || true
+                podman rm -f --ignore hku-audit-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-audit-fs-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-audit-fs-srv-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-config-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-fs-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-fs-json-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-os-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-os-high-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-trivy-os-json-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-intranet-verify-${JOB_NAME}-${BUILD_NUMBER} \
+                             hku-verify-db-${JOB_NAME}-${BUILD_NUMBER} 2>/dev/null || true
 
                 # Force-clear any other container still holding the scan-only
                 # image. ${SCAN_IMAGE} is never used by the production
@@ -1750,42 +1719,43 @@ UAT_DB=${env.UAT_DB}
             '''
         }
         success {
-            echo "Pipeline SUCCESS — ${env.FULL_IMAGE} was scanned and is live on UAT. Nothing was deployed to production."
-            emailext (
-                subject: "✅ UAT build #${BUILD_NUMBER} PASSED — ${env.FULL_IMAGE} is live on UAT",
-                body: """<h2>HKU ENGG Intranet — CI/CD — UAT Build #${BUILD_NUMBER} PASSED</h2>
-                    <p>Image: <code>${env.FULL_IMAGE}</code></p>
-                    <p>Digest: <code>${env.IMAGE_DIGEST}</code></p>
-                    <p>Application: <code>${APP_REPO}</code> @ <code>${APP_COMMIT}</code></p>
-                    <p>Image scan (Trivy, open source): <b>compliant</b> — the image does not run as root (DS002 + the built image's own USER), no HIGH/CRITICAL Containerfile misconfiguration</p>
-                    <p>Code scan: no secrets in the source tree, no HIGH/CRITICAL dependency advisories, no CRITICAL OS CVEs</p>
-                    <p>Deploy verify: /health + SPA root ok on <code>127.0.0.1:${VERIFY_PORT}</code></p>
-                    <p><b>UAT</b>: <a href=\"http://${UAT_HOST}:${UAT_PORT}/\">http://${UAT_HOST}:${UAT_PORT}/</a> (database <code>${UAT_DB}</code>)</p>
-                    <p><b>PROD</b>: not touched. This job never deploys to production.</p>
-                    <p><b>Next step</b>: test UAT. When it passes, start the <code>pipeline-prod</code> job to promote these exact bytes — the promotion record is <code>${env.PROMOTION_FILE}</code>.</p>
-                    <p>Reports: <a href=\"${BUILD_URL}artifact/\">vulnerability-report.html (one page — image and code), trivy-config-report.txt, audit-scope-root.txt, audit-scope-server.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
-                       Console: <a href=\"${BUILD_URL}console\">build console</a><br>
-                       Build: <a href=\"${BUILD_URL}\">#${BUILD_NUMBER}</a></p>
-                """,
-                mimeType: 'text/html',
-                to: 'tim.wong@systex.com.hk'
-            )
+            // A `post` block only accepts STEPS, so the Groovy below lives
+            // inside a `script` block.
+            script {
+                emailext (
+                    subject: "✅ UAT build #${BUILD_NUMBER} PASSED - ${env.FULL_IMAGE} is live on UAT",
+                    body: """<h2>HKU ENGG Intranet - CI/CD - UAT build #${BUILD_NUMBER} PASSED</h2>
+                        <p>Image: <code>${env.FULL_IMAGE}</code></p>
+                        <p>Digest: <code>${env.IMAGE_DIGEST}</code></p>
+                        <p>Branch: <code>${env.APP_BRANCH}</code> @ <code>${env.APP_COMMIT}</code></p>
+                        <p>Source fingerprint: <code>${env.APP_HASH}</code></p>
+                        <p><b>UAT</b>: <a href=\"http://${UAT_HOST}:${UAT_PORT}/\">http://${UAT_HOST}:${UAT_PORT}/</a> (database <code>${UAT_DB}</code>)</p>
+                        <p>The promotion record has been written: production is promoted from these
+                           exact bytes, and only after a human has tested them.</p>
+                        <p>Console: <a href=\"${env.BUILD_URL}console\">build console</a><br>
+                           Build: <a href=\"${env.BUILD_URL}\">#${BUILD_NUMBER}</a></p>
+                    """,
+                    mimeType: 'text/html',
+                    to: 'tim.wong@systex.com.hk'
+                )
+            }
         }
         failure {
-            echo "Pipeline FAILED — check the failing stage above for the blocking finding"
-            emailext (
-                subject: "❌ UAT build #${BUILD_NUMBER} FAILED",
-                body: """<h2>HKU ENGG Intranet — CI/CD — UAT Build #${BUILD_NUMBER} FAILED</h2>
-                    <p>Image: <code>${env.FULL_IMAGE ?: 'unresolved'}</code></p>
-                    <p>Check the console for the failure stage. This job only ever touches UAT, so nothing was deployed to UAT and nothing was deployed to production.</p>
-                    <p>Reports: <a href=\"${BUILD_URL}artifact/\">vulnerability-report.html (one page — image and code), trivy-config-report.txt, audit-scope-root.txt, audit-scope-server.txt, trivy-secret-report.txt, trivy-report.txt, trivy-os-report.txt</a><br>
-                       Console: <a href=\"${BUILD_URL}console\">build console</a><br>
-                       Build: <a href=\"${BUILD_URL}\">#${BUILD_NUMBER}</a></p>
-                """,
-                mimeType: 'text/html',
-                attachLog: true,
-                to: 'tim.wong@systex.com.hk'
-            )
+            script {
+                emailext (
+                    subject: "❌ UAT build #${BUILD_NUMBER} FAILED",
+                    body: """<h2>HKU ENGG Intranet - CI/CD - UAT build #${BUILD_NUMBER} FAILED</h2>
+                        <p>Image: <code>${env.FULL_IMAGE ?: 'unresolved'}</code></p>
+                        <p>Check the console for the failing stage. The promotion record was not
+                           changed - only a build that reached UAT writes it.</p>
+                        <p>Console: <a href=\"${env.BUILD_URL}console\">build console</a><br>
+                           Build: <a href=\"${env.BUILD_URL}\">#${BUILD_NUMBER}</a></p>
+                    """,
+                    mimeType: 'text/html',
+                    attachLog: true,
+                    to: 'tim.wong@systex.com.hk'
+                )
+            }
         }
     }
 }

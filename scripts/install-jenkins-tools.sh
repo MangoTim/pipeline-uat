@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Install the tools the pipeline-uat Jenkins job needs, INSIDE the Jenkins
-# container on 192.168.147.104 — the CI host, which sits with UAT.
+# container on 192.168.147.110 — the CI host, which sits with DEV.
 #
 # The jenkins-with-podman image is a slim Debian image that ships neither
 # python3 nor ansible. Both are needed:
 #
-#   ansible-playbook  — the deploy stages (Deploy UAT / Deploy PROD)
+#   ansible-playbook  — the deploy stages (Deploy DEV / Deploy UAT / Deploy PROD)
 #   python3           — the Ansible controller on Debian
 #
 # It also checks that the SSH key the pipeline authenticates with is in
@@ -26,7 +26,8 @@
 #   podman cp scripts/install-jenkins-tools.sh jenkins:/var/jenkins_home/
 #   podman exec jenkins bash /var/jenkins_home/install-jenkins-tools.sh
 #
-# The SSH key — the pipeline uses it to reach .104 (UAT) and .105 (PROD):
+# The SSH key — the pipeline uses it to reach .110 (DEV), .111 (UAT) and
+# .112 (PROD):
 #
 #   podman cp ~/.ssh/id_rhai108_rsa jenkins:/var/jenkins_home/.ssh/
 #   podman exec jenkins chmod 600 /var/jenkins_home/.ssh/id_rhai108_rsa
@@ -34,7 +35,7 @@
 set -euo pipefail
 
 SSH_KEY="${SSH_KEY:-/var/jenkins_home/.ssh/id_rhai108_rsa}"
-REGISTRY="${REGISTRY:-192.168.147.104:8082}"
+REGISTRY="${REGISTRY:-192.168.147.110:8082}"
 
 echo "=== before ==="
 command -v ansible-playbook || echo "ansible-playbook: MISSING"
